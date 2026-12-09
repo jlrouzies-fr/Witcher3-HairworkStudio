@@ -156,6 +156,10 @@ json App::agentStep(const json& stp, const std::string& out, int& rc) {
             simulate = stp.value("on", true);
             teleport = true;
             r["simulate"] = simulate;
+        } else if (d == "tied") {
+            // tied hair (Studio issue 2): see App::tiedCommand
+            r = tiedCommand(stp);
+            if (r.contains("error")) rc = 1;
         } else if (d == "stiffness") {
             auto ix = selectGuides(stp.value("where", json::object({{"all", true}})));
             smap.ensure(groom.P.size());

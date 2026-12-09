@@ -150,6 +150,18 @@ bool HairRuntime::loadPixelShader(const std::vector<char>& cso) {
     return SUCCEEDED(dev->CreatePixelShader(cso.data(), cso.size(), nullptr, &ps));
 }
 
+void HairRuntime::copyTuning(const HairRuntime& o) {
+    boneStiffEmu = o.boneStiffEmu; gameAccurate = o.gameAccurate; ptHairsPerFace = o.ptHairsPerFace; ptHairsPerFaceGame = o.ptHairsPerFaceGame;
+    ptTipScale = o.ptTipScale; ptWidthExp = o.ptWidthExp; ptScaleExp = o.ptScaleExp; ptVeilWref = o.ptVeilWref; ptDensityMip = o.ptDensityMip;
+    ptDensityMipGame = o.ptDensityMipGame; ptWidthConst = o.ptWidthConst; ptWidthFloor = o.ptWidthFloor; ptLodEmu = o.ptLodEmu;
+    ptLodDistScale = o.ptLodDistScale; ptLodT = o.ptLodT; ptCamDistSdk = o.ptCamDistSdk; ptRoughness = o.ptRoughness; ptNeutralise = o.ptNeutralise;
+    ptStiffByFur = o.ptStiffByFur; ptCountExp = o.ptCountExp; ptTbExp = o.ptTbExp; ptRootAlphaMode = o.ptRootAlphaMode;
+    ptRootAlphaFalloff = o.ptRootAlphaFalloff; ptWidthScale = o.ptWidthScale; ptSpline = o.ptSpline; ptWaveScale = o.ptWaveScale;
+    ptHairScatter = o.ptHairScatter; ptLook = o.ptLook; ptVeil = o.ptVeil; ptOpacity = o.ptOpacity; ptTransmit = o.ptTransmit; ptSharp = o.ptSharp;
+    ptTint = o.ptTint; ptMsSat = o.ptMsSat; ptMsSatAmb = o.ptMsSatAmb; ptLayers = o.ptLayers; ptBury = o.ptBury; ptSatChroma = o.ptSatChroma;
+    ptGameLight = o.ptGameLight; ptGate = o.ptGate;
+}
+
 void HairRuntime::freeInstance() {
     if (readStage) { readStage->Release(); readStage = nullptr; readStageBytes = 0; }
     if (!sdk) return;

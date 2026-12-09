@@ -291,6 +291,8 @@ bool App::openConfig(const std::string& cfg, bool rebuildPrep) {
     presets = loadPresets(pack, set.repo + "\\desktop_studio\\presets", packMaterials);
     presetSel = 0;
     smap.reset(pack.guides.size());
+    tied.reset(pack.guides.size());
+    tiedOn = false;
     stiffDirty = true;
     sel.clear();
     configName = cfg;
@@ -402,11 +404,128 @@ void App::rebuildHair() {
     hw.setColorTexture(atlasOn && bakedColorSrv ? bakedColorSrv : colorSrv);
     hw.sphereR.assign(colR.empty() ? 0 : pack.spheres.size(), -1.0f);
     for (auto& [i, r] : colR) if (i >= 0 && i < (int)hw.sphereR.size()) hw.sphereR[i] = r;
-    if (!hw.build(pack, groom, guideOfAsset, atlasOn ? &atlas.uv : nullptr, hideGuide.empty() ? nullptr : &hideGuide, hideFace.empty() ? nullptr : &hideFace)) { status = "HairWorks: " + hw.lastError; logf("%s", status.c_str()); }
+    // tied hair (Hair mode): the faces whose guides are all tied are left out of the simulated instance and drawn by hwTied
+    std::vector<char> hg = hideGuide, hf = hideFace, tg, tf;
+    bool split = fur == 0 && tiedSplit(hg, hf, tg, tf);
+    if (!hw.build(pack, groom, guideOfAsset, atlasOn ? &atlas.uv : nullptr, hg.empty() ? nullptr : &hg, hf.empty() ? nullptr : &hf)) { status = "HairWorks: " + hw.lastError; logf("%s", status.c_str()); }
+    if (fur == 0) {
+        tiedOn = false;
+        if (split && !tiedSdkTried) {
+            tiedSdkTried = true;
+            auto cso = readFile(exeDir() + "\\hair_ps.cso");
+            tiedSdkOk = hwTied.load(set.dllPath(), gfx.dev, gfx.ctx) && !cso.empty() && hwTied.loadPixelShader(cso);
+            logf("tied hair runtime: %s", tiedSdkOk ? "loaded" : ("not available: " + hwTied.lastError).c_str());
+        }
+        if (split && tiedSdkOk) {
+            hwTied.setDensityTexture(atlasOn && bakedDensitySrv ? bakedDensitySrv : densitySrv);
+            hwTied.setColorTexture(atlasOn && bakedColorSrv ? bakedColorSrv : colorSrv);
+            hwTied.setStiffnessTexture(nullptr);
+            hwTied.sphereR.clear();
+            tiedOn = hwTied.build(pack, groom, tiedGuideOfAsset, atlasOn ? &atlas.uv : nullptr, &tg, &tf);
+            if (!tiedOn) logf("tied hair: %s", hwTied.lastError.c_str());
+        }
+    }
     stiffDirty = true;
     teleport = true;
     assetDirty = false;
     lastBuild = headless ? 0 : ImGui::GetTime();
+}
+
+// ---- tied hair (Studio issue 2): hide masks of the hair fur's two HairWorks instances
+bool App::tiedSplit(std::vector<char>& sg, std::vector<char>& sf, std::vector<char>& tg, std::vector<char>& tf) {
+    if (!tied.any()) return false;
+    const size_t n = groom.P.size(), nf = groom.faces.size();
+    tied.ensure(n);
+    std::vector<char> faceTied(nf, 0), usedSim(n, 0), usedTied(n, 0);
+    size_t nt = 0;
+    for (size_t fi = 0; fi < nf; fi++) {
+        const Face& f = groom.faces[fi];
+        bool all = true;
+        for (int c = 0; c < 3; c++) all = all && f.g[c] >= 0 && f.g[c] < (int)n && tied.frozen[f.g[c]];
+        faceTied[fi] = all ? 1 : 0;
+        nt += all ? 1 : 0;
+        for (int c = 0; c < 3; c++) if (f.g[c] >= 0 && f.g[c] < (int)n) (all ? usedTied : usedSim)[f.g[c]] = 1;
+    }
+    if (nt == 0 || nt == nf) return false;   // nothing to split (no whole tied face), or no simulated hair would be left
+    if (sg.size() < n) sg.resize(n, 0);
+    if (sf.size() < nf) sf.resize(nf, 0);
+    tg.assign(n, 0);
+    tf.assign(nf, 0);
+    for (size_t fi = 0; fi < nf; fi++) (faceTied[fi] ? sf : tf)[fi] = 1;
+    for (size_t i = 0; i < n; i++) {
+        if (tied.frozen[i] && !usedSim[i]) sg[i] = 1;   // a tied guide of a mixed face stays simulated with that face
+        if (!usedTied[i]) tg[i] = 1;
+    }
+    return true;
+}
+
+void App::tiedSet(const std::vector<int>& ix, bool on) {
+    if (fur != 0) return;
+    tied.ensure(groom.P.size());
+    for (int i : ix) {
+        if (i < 0 || i >= (int)tied.frozen.size()) continue;
+        tied.frozen[i] = on ? 1 : 0;
+        if (!on) for (auto& s : tied.skin) if (i < (int)s.mask.size()) s.mask[i] = 0;
+    }
+    if (!tied.any()) tied.skin.clear();
+    assetDirty = true;
+    teleport = true;
+}
+
+// {"do": "tied", "where": <selector> | "selection", "on": true | false, "bone": "dyng_hair_c_01", "w": 0.4,
+//  "look": {path: value | null}, "clear": true}: mark guides as tied (not simulated), weight tied guides to a bone
+// (w 0 removes that bone), set / remove look values of the tied fur only. Every key is optional: no key = report.
+json App::tiedCommand(const json& c) {
+    json r = json::object();
+    if (fur != 0) { r["error"] = "tied hair belongs to the hair fur: switch to Hair mode first"; return r; }
+    tied.ensure(groom.P.size());
+    if (c.value("clear", false)) { tied.reset(groom.P.size()); assetDirty = true; teleport = true; }
+    std::vector<int> ix;
+    if (c.contains("where")) ix = selectGuides(c["where"]);
+    if (c.contains("on")) {
+        if (!c.contains("where")) { r["error"] = "tied: 'on' needs 'where' (a guide selector or \"selection\")"; return r; }
+        tiedSet(ix, c["on"].get<bool>());
+        r["changed"] = ix.size();
+    }
+    if (c.contains("bone")) {
+        std::string bone = c["bone"].get<std::string>();
+        float w = std::clamp(c.value("w", 0.4f), 0.0f, 1.0f);
+        bool okName = !bone.empty() && bone.size() <= 40;
+        for (char ch : bone) okName = okName && (isalnum((unsigned char)ch) || ch == '_');
+        if (!okName) { r["error"] = "tied: bone must be a plain bone name (letters, digits, _)"; return r; }
+        auto it = std::find_if(tied.skin.begin(), tied.skin.end(), [&](const TiedSkin& s) { return s.bone == bone; });
+        if (w <= 0.0f) { if (it != tied.skin.end()) tied.skin.erase(it); }
+        else {
+            if (it == tied.skin.end()) {
+                if (tied.skin.size() >= 8) { r["error"] = "tied: at most 8 bones"; return r; }
+                tied.skin.push_back({bone, w, std::vector<char>(groom.P.size(), 0)}); it = tied.skin.end() - 1;
+            }
+            it->w = w;
+            it->mask.assign(groom.P.size(), 0);
+            int nSet = 0;
+            // no selector: every tied guide
+            if (!c.contains("where")) { for (size_t i = 0; i < tied.frozen.size(); i++) if (tied.frozen[i]) { it->mask[i] = 1; nSet++; } }
+            else for (int i : ix) if (i >= 0 && i < (int)tied.frozen.size() && tied.frozen[i]) { it->mask[i] = 1; nSet++; }
+            r["weighted"] = nSet;
+            if (!nSet) { tied.skin.erase(it); r["warning"] = "no tied guide in the selection: tie the guides first"; }
+            else if (pack.boneIndex(bone) < 0) r["note"] = "the fur has no bone '" + bone + "': the export takes it from the hair card mesh's skeleton (its dangle bones) and stops if it is not there";
+        }
+    }
+    if (c.contains("look") && c["look"].is_object())
+        for (auto& [k, v] : c["look"].items()) { if (v.is_null()) tied.look.erase(k); else tied.look[k] = v; }
+    int tf = 0, mf = 0;
+    tied.faceCounts(groom, tf, mf);
+    r["tied_guides"] = tied.count();
+    r["tied_faces"] = tf;
+    r["mixed_faces"] = mf;
+    r["faces"] = groom.faces.size();
+    r["look"] = tied.look;
+    json sk = json::array();
+    for (auto& s : tied.skin) { int n = 0; for (char v : s.mask) n += v ? 1 : 0; sk.push_back({{"bone", s.bone}, {"w", s.w}, {"guides", n}}); }
+    r["skin"] = sk;
+    if (tf == (int)groom.faces.size() && tf > 0) r["warning"] = "every growth face is tied: the export needs some simulated hair left (or set simulate = 0 on the whole fur)";
+    else if (tied.any() && tf == 0) r["warning"] = "no growth face has three tied guides yet: nothing will be split";
+    return r;
 }
 
 void App::buildBeard() {
@@ -704,11 +823,18 @@ void App::step(double dt) {
     hw.updateDescriptor(look, {w.x, w.y, w.z}, simulate, sdkGuides, showCollision, showGrowth, forceCloseLod, colorize,
                         smap.painted);
     hw.skin(M, teleport);
+    std::vector<XMFLOAT4X4> Mb;
     if (beardOn) {   // the parked fur (preview)
-        std::vector<XMFLOAT4X4> Mb;
         furMatrices(beardPk, fur == 0, Mb);
         hwBeard.updateDescriptor(beardLook, {w.x, w.y, w.z}, simulate, false, false, false, forceCloseLod, colorize, beardSlot.smap.painted);
         hwBeard.skin(Mb, teleport);
+    }
+    if (tiedOn) {   // tied hair: the hair fur's look (+ its tied-only values), never simulated, skinned like the hair fur
+        Look tl = fur == 0 ? look : beardLook;
+        for (auto& [k, v] : tied.look.items()) { if (v.is_number()) tl.setF(k, v.get<float>()); else tl.setJson(k, v); }
+        hwTied.copyTuning(fur == 0 ? hw : hwBeard);
+        hwTied.updateDescriptor(tl, {w.x, w.y, w.z}, false, false, false, false, forceCloseLod, colorize, false);
+        hwTied.skin(fur == 0 ? M : Mb, teleport);
     }
     teleport = false;
     if (!paused && simulate) {
@@ -717,6 +843,7 @@ void App::step(double dt) {
         while (simAcc >= simStep - 1e-9 && n < 4) {
             hw.step(float(simStep));
             if (beardOn) hwBeard.step(float(simStep));
+            if (tiedOn) hwTied.step(float(simStep));
             simAcc -= simStep;
             n++;
         }
@@ -724,6 +851,7 @@ void App::step(double dt) {
     } else if (stepOnce || !simulate) {
         hw.step(1.0f / 60.0f);
         if (beardOn) hwBeard.step(1.0f / 60.0f);
+        if (tiedOn) hwTied.step(1.0f / 60.0f);
     }
     stepOnce = false;
 }
@@ -880,6 +1008,7 @@ void App::drawScene() {
         gfx.snapshotShadowMeshes();
         if (showHair && sdkOk) hw.renderShadow(lightV, lightP, float(gfx.shadowSize));
         if (showHair && beardOn && showBeard) hwBeard.renderShadow(lightV, lightP, float(gfx.shadowSize));
+        if (tiedVisible()) hwTied.renderShadow(lightV, lightP, float(gfx.shadowSize));
     }
     // ---- sky occlusion: one orthographic depth map per sky direction (meshes + hair), 1.5 m around the head and
     // shoulders. Lighting quality 1 = 8 directions, 2 = 16 (README "Rendering").
@@ -923,6 +1052,7 @@ void App::drawScene() {
             XMStoreFloat4x4(&kp, KP);
             hw.renderShadow(kv, kp, float(gfx.aoSize));
             if (beardOn && showBeard) hwBeard.renderShadow(kv, kp, float(gfx.aoSize));
+            if (tiedVisible()) hwTied.renderShadow(kv, kp, float(gfx.aoSize));
         }
     }
     if (nAo > 0) aoNext = aoAll ? 0 : (aoNext + aoN) % nAo;
@@ -1106,13 +1236,17 @@ void App::drawScene() {
             // filter) or when that is under 0.5 (mode 2): a root zone in front shows the skin / scene, not the hair behind
             // it. Depth prepass of the hair, then one shading pass on the closest hair only, blended by that alpha.
             hw.render(viewM, hairProj, fov, float(gfx.w), float(gfx.h), gfx.lightCb, true);
+            if (tiedOn && fur == 0) hwTied.render(viewM, hairProj, fov, float(gfx.w), float(gfx.h), gfx.lightCb, true);
             gfx.ctx->OMSetBlendState(hw.ptRootAlphaMode == 1 ? gfx.bsAlpha : gfx.bsOpaque, nullptr, 0xffffffff);
             gfx.ctx->OMSetDepthStencilState(gfx.dsTestNoWrite, 0);
             hw.render(viewM, hairProj, fov, float(gfx.w), float(gfx.h), gfx.lightCb);
+            if (tiedOn && fur == 0) hwTied.render(viewM, hairProj, fov, float(gfx.w), float(gfx.h), gfx.lightCb);
             gfx.ctx->OMSetBlendState(ptl ? (gfx.bsPt ? gfx.bsPt : gfx.bsAlpha) : gfx.bsOpaque, nullptr, 0xffffffff);
             gfx.ctx->OMSetDepthStencilState(gfx.dsOn, 0);
-        } else
+        } else {
         hw.render(viewM, hairProj, fov, float(gfx.w), float(gfx.h), gfx.lightCb);
+        if (tiedOn && fur == 0) hwTied.render(viewM, hairProj, fov, float(gfx.w), float(gfx.h), gfx.lightCb);
+        }
         if (ptLoadSim && ptMs > 0) {   // PT load sim: repeat the hair pass so the GPU load follows the estimate (Vesemir ~ 1 pass per 14 ms)
             int extra = std::min(12, std::max(0, int(std::round(ptMs / ptCalib.vesemir)) - 1));
             for (int i = 0; i < extra; i++) hw.render(viewM, projM, fov, float(gfx.w), float(gfx.h), gfx.lightCb);
@@ -1129,6 +1263,7 @@ void App::drawScene() {
             D3D11_MAPPED_SUBRESOURCE mb;
             if (SUCCEEDED(gfx.ctx->Map(gfx.lightCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mb))) { memcpy(mb.pData, &Lb, sizeof Lb); gfx.ctx->Unmap(gfx.lightCb, 0); }
             hwBeard.render(viewM, projM, fov, float(gfx.w), float(gfx.h), gfx.lightCb);
+            if (tiedOn && fur == 1) hwTied.render(viewM, projM, fov, float(gfx.w), float(gfx.h), gfx.lightCb);   // Beard mode: the parked hair's tied part
             if (SUCCEEDED(gfx.ctx->Map(gfx.lightCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mb))) { memcpy(mb.pData, &L, sizeof L); gfx.ctx->Unmap(gfx.lightCb, 0); }
         } else if (gameLight) {
             D3D11_MAPPED_SUBRESOURCE mh;
@@ -1891,6 +2026,28 @@ static std::string writeFurFiles(App& a, const std::string& base, bool allowPain
         for (auto& [i, r] : a.colR) if (i >= 0 && i < (int)pack.spheres.size()) cr.push_back({{"i", i}, {"bone", pack.spheres[i].bone}, {"r_old", pack.spheres[i].r}, {"r", r}});
         geo["collision_r"] = cr;
     }
+    if (a.fur == 0 && a.tied.any()) {   // tied hair (desk_export.split_tied): masks follow the exported (alive) guide order
+        json tm = json::array();
+        for (size_t i = 0; i < groom.P.size(); i++) if (map[i] >= 0) tm.push_back(i < a.tied.frozen.size() && a.tied.frozen[i] ? 1 : 0);
+        json tj = {{"mask", tm}};
+        if (!a.tied.look.empty()) {   // [type hint, value] as the look export writes them
+            Look tl = a.look;
+            tl.over.clear();
+            for (auto& [k, v] : a.tied.look.items()) { if (v.is_number()) tl.setF(k, v.get<float>()); else tl.setJson(k, v); }
+            json ts = json::object(), all = tl.exportLook()["set"];
+            for (auto& [k, v] : a.tied.look.items()) if (all.contains(k)) ts[k] = all[k]; else if (a.look.over.count(k)) ts[k] = v.is_number_float() ? json{"Float", v} : json{"auto", v};
+            tj["look"] = ts;
+        }
+        json sk = json::array();
+        for (auto& s : a.tied.skin) {
+            json sm = json::array();
+            bool on = false;
+            for (size_t i = 0; i < groom.P.size(); i++) if (map[i] >= 0) { bool v = i < s.mask.size() && s.mask[i] && i < a.tied.frozen.size() && a.tied.frozen[i]; sm.push_back(v ? 1 : 0); on = on || v; }
+            if (on) sk.push_back({{"bone", s.bone}, {"w", s.w}, {"mask", sm}});
+        }
+        if (!sk.empty()) tj["skin"] = sk;
+        geo["tied"] = tj;
+    }
     geo["budget"] = {{"hairs", a.bud.hairs}, {"hairs_close", a.bud.hairsClose}, {"ratio", a.bud.ratio}, {"ref", a.bud.refName}};
     std::ofstream(base + "_geo.json") << geo.dump();
     std::string stiffArg;
@@ -2072,6 +2229,7 @@ json App::furState() const {
     j["stiffness"] = {{"s", smap.guideS}, {"r", smap.guideR}};
     if (!colR.empty()) { json cr = json::object(); for (auto& [i, r] : colR) cr[std::to_string(i)] = r; j["collision_r"] = cr; }
     if (pack.colModified) { json cj = colToJson(); cj.erase("collision_r"); j["colliders"] = cj; }   // the fitted / edited set (colliders.cpp)
+    if (fur == 0) { json tj = tied.toJson(groom.P.size()); if (!tj.is_null()) j["tied"] = tj; }   // tied hair (hair fur only)
     return j;
 }
 
@@ -2104,6 +2262,12 @@ void App::applyFurState(const json& j) {
         auto s = j["stiffness"].value("s", json::array()), r = j["stiffness"].value("r", json::array());
         for (size_t i = 0; i < s.size() && i < smap.guideS.size(); i++) smap.guideS[i] = s[i];
         for (size_t i = 0; i < r.size() && i < smap.guideR.size(); i++) smap.guideR[i] = r[i];
+    }
+    if (fur == 0) {
+        tied.reset(groom.P.size());
+        if (j.contains("tied") && !tied.fromJson(j["tied"], groom.P.size()))
+            logf("project tied hair not applied: made for %d guides, this groom has %d", j["tied"].value("guides", 0), (int)groom.P.size());
+        assetDirty = true;
     }
 }
 

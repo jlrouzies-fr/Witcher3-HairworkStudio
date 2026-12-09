@@ -111,6 +111,21 @@ struct App {
     // every tool, check, budget and MCP command acts on it) and these "beard*" members hold the PARKED fur, shown as
     // a preview: the beard in Hair mode, the hair in Beard mode. Both edit sets go into the project and the export.
     HairRuntime hwBeard;
+    // tied hair (materials.h TiedState, Studio issue 2): the HAIR fur's tied guides (never swapped with the beard slot) and
+    // their own, not simulated HairWorks instance for the preview (third runtime object, loaded on first use)
+    TiedState tied;
+    HairRuntime hwTied;
+    bool tiedSdkTried = false, tiedSdkOk = false, tiedOn = false;
+    std::vector<int> tiedGuideOfAsset;
+    char tiedBone[48] = "";
+    float tiedW = 0.4f;
+    Groom& hairGroom() { return fur == 0 ? groom : beardGroom; }
+    bool tiedVisible() const { return tiedOn && (fur == 0 ? showHair : (beardOn && showBeard)); }
+    // hide masks of the two instances of the hair fur: faces whose 3 guides are all tied -> the tied instance, the rest
+    // (and the user's own hide masks) -> the simulated one. false = nothing to split
+    bool tiedSplit(std::vector<char>& simHideG, std::vector<char>& simHideF, std::vector<char>& tiedHideG, std::vector<char>& tiedHideF);
+    void tiedSet(const std::vector<int>& ix, bool on);
+    json tiedCommand(const json& c);     // agent / MCP "tied"
     DeskPack beardPk;
     Groom beardGroom;
     Look beardLook;

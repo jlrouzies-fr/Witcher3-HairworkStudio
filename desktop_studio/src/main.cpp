@@ -105,6 +105,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 static void shutdownAll(HWND hwnd) {
     if (g_app.job.th.joinable()) g_app.job.th.join();
     if (g_app.fur == 1) g_app.swapFur();   // Beard mode: the runtimes are swapped; give hwBeard its own SDK object back
+    if (g_app.tiedSdkOk) g_app.hwTied.shutdown(false);   // third SDK object (tied hair), same rule as the beard's
     g_app.hwBeard.shutdown(false);   // second SDK object: releasing two SDK objects of this 2016 DLL crashes at exit; process exit frees it
     g_app.hw.shutdown();
     ImGui_ImplDX11_Shutdown();

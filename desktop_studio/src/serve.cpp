@@ -7331,7 +7331,7 @@ json App::serveCommand(const json& c, const std::string& out, bool& quit) {
     }
     if (tmpShot) pack.shots.erase("999");
     bool edit = d == "ops" || d == "curl" || d == "delete" || d == "shorten" || d == "duplicate" || d == "look" || d == "material" ||
-                d == "hold_curls" || d == "stiffness" || d == "fur";
+                d == "hold_curls" || d == "stiffness" || d == "fur" || d == "tied";
     if (edit) { smap.ensure(groom.P.size()); settleRest(*this, 0.5); r["status"] = status_(); }
     if (rc) r["error"] = r.value("error", std::string("step failed (code ") + std::to_string(rc) + ")");
     return r;

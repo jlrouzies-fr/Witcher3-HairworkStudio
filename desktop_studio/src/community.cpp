@@ -424,6 +424,38 @@ std::vector<std::string> packExtrasErrors(const json& doc) {
         if (ok) for (auto& [k, v] : st.items()) if (k != "guides" && k != "s" && k != "r") ok = false;
         if (!ok) e.push_back("stiffness needs guides (count) and s / r lists of that length with values 0-1");
     }
+    // 2026-12-07 (Studio issue 2): tied hair. "frozen" = per-guide mask (index = guide index after the ops, "guides" = that
+    // count) of the guides that are not simulated; "frozen_params" = look values of the tied fur only; "skin" = tied guides
+    // blended onto a bone by name. frozen_params / skin need frozen.
+    size_t fzN = 0;
+    auto mask01 = [](const json& m, size_t n) { if (!m.is_array() || m.size() != n) return false; for (auto& x : m) if (!(x.is_number_integer() && (x.get<long long>() == 0 || x.get<long long>() == 1))) return false; return true; };
+    if (doc.contains("frozen")) {
+        const json& fz = doc["frozen"];
+        bool ok = fz.is_object() && fz.size() == 2 && fz.contains("guides") && fz["guides"].is_number_integer() && fz["guides"].get<long long>() > 0 && fz["guides"].get<long long>() <= 100000;
+        if (ok) { fzN = (size_t)fz["guides"].get<long long>(); ok = fz.contains("mask") && mask01(fz["mask"], fzN); }
+        if (!ok) { e.push_back("frozen needs guides (count) and a mask list of that length with 0 / 1"); fzN = 0; }
+    }
+    if (doc.contains("frozen_params")) {
+        const json& fp = doc["frozen_params"];
+        bool ok = doc.contains("frozen") && fp.is_object() && fp.size() <= 64;
+        if (ok) for (auto& [k, v] : fp.items()) {
+            bool vok = v.is_boolean() || (v.is_number() && std::isfinite(v.get<double>())) || (v.is_string() && v.get<std::string>().size() <= 64);
+            if (v.is_array() && v.size() <= 16) { vok = true; for (auto& x : v) vok = vok && x.is_number(); }
+            if (v.is_object() && v.size() <= 4) { vok = true; for (auto& [k2, x] : v.items()) vok = vok && x.is_number(); }
+            if (!reOk(k, "^[A-Za-z0-9_.]{1,96}$") || !vok) { ok = false; break; }
+        }
+        if (!ok) e.push_back("frozen_params needs 'frozen' and is an object of look path -> value (at most 64)");
+    }
+    if (doc.contains("skin")) {
+        const json& sk = doc["skin"];
+        bool ok = fzN > 0 && sk.is_array() && sk.size() <= 8;
+        if (ok) for (auto& s : sk) {
+            ok = s.is_object() && s.size() == 3 && s.contains("bone") && s["bone"].is_string() && reOk(s["bone"].get<std::string>(), "^[A-Za-z0-9_]{1,40}$") &&
+                 s.contains("w") && num(s["w"], 0.001, 1.0) && s.contains("mask") && mask01(s["mask"], fzN);
+            if (!ok) break;
+        }
+        if (!ok) e.push_back("skin needs 'frozen' and is a list (at most 8) of {bone (name), w (0-1), mask (0 / 1 per guide)}");
+    }
     return e;
 }
 
@@ -450,7 +482,7 @@ std::vector<std::string> validatePack(const fs::path& d, bool installCheck) {
     if (us == std::string::npos || lower(fn.substr(0, us)) != lower(str("author")) || fn.substr(us + 2) != str("name")) e.push_back("folder name must be <author>__<name> of pack.json");
     if (!readJson(d / "edits.hwgroom", doc) || !doc.is_object()) { e.push_back("edits.hwgroom missing or unreadable"); return e; }
     if (doc.value("format", "") != "hwgroom" || doc.value("version", 0) != 1) e.push_back("edits.hwgroom: format must be hwgroom, version 1");
-    for (auto& [k, v] : doc.items()) if (k != "format" && k != "version" && k != "character" && k != "tol" && k != "params" && k != "ops" && k != "colliders" && k != "material" && k != "stiffness") e.push_back("edits.hwgroom: unknown field " + k);
+    for (auto& [k, v] : doc.items()) if (k != "format" && k != "version" && k != "character" && k != "tol" && k != "params" && k != "ops" && k != "colliders" && k != "material" && k != "stiffness" && k != "frozen" && k != "frozen_params" && k != "skin") e.push_back("edits.hwgroom: unknown field " + k);
     for (auto& m2 : packExtrasErrors(doc)) e.push_back("edits.hwgroom: " + m2);
     if (doc.contains("tol") && !(doc["tol"].is_number() && doc["tol"].get<double>() > 0 && doc["tol"].get<double>() <= 0.05)) e.push_back("edits.hwgroom: tol out of range");
     if (!doc.contains("ops") || !doc["ops"].is_array()) e.push_back("edits.hwgroom: ops missing");
@@ -559,7 +591,7 @@ void applyPack(App& a, const std::string& dir) {
     int skipped = 0;
     auto ops = cm::toStudio(hw, &skipped);
     bool hasExtras = (hwDoc.contains("params") && hwDoc["params"].is_object() && !hwDoc["params"].empty()) || hwDoc.contains("colliders") ||
-                     hwDoc.contains("material") || hwDoc.contains("stiffness");
+                     hwDoc.contains("material") || hwDoc.contains("stiffness") || hwDoc.contains("frozen");
     if (ops.empty() && !hasExtras) { setMsg("Nothing to apply: the pack has no edit ops."); return; }
     {   // colliders: refuse the whole pack before any change when a bone is missing (a pack for another skeleton)
         auto ce = packExtrasErrors(hwDoc);
@@ -654,6 +686,23 @@ void applyPack(App& a, const std::string& dir) {
             warn += "; stiffness map set";
         } else warn += "; stiffness map NOT set (made for " + std::to_string(n) + " guides, this groom has " + std::to_string(a.groom.P.size()) + ")";
     }
+    if (hwDoc.contains("frozen")) {   // tied hair (issue 2): mask valid only for the same guide count after the ops; hair fur only
+        size_t n = hwDoc["frozen"]["guides"].get<size_t>();
+        if (a.fur != 0) warn += "; tied hair NOT set (it belongs to the hair fur)";
+        else if (n != a.groom.P.size()) warn += "; tied hair NOT set (made for " + std::to_string(n) + " guides, this groom has " + std::to_string(a.groom.P.size()) + ")";
+        else {
+            json tj = {{"guides", n}, {"mask", hwDoc["frozen"]["mask"]}};
+            if (hwDoc.contains("frozen_params")) tj["look"] = hwDoc["frozen_params"];
+            if (hwDoc.contains("skin")) tj["skin"] = hwDoc["skin"];
+            a.tied.fromJson(tj, n);
+            a.assetDirty = true;
+            a.teleport = true;
+            int tf = 0, mf = 0;
+            a.tied.faceCounts(a.groom, tf, mf);
+            warn += "; tied hair set (" + std::to_string(a.tied.count()) + " guides, " + std::to_string(tf) + " faces not simulated)";
+            for (auto& s : a.tied.skin) if (a.pack.boneIndex(s.bone) < 0) warn += "; bone " + s.bone + " is not in the fur: the export takes it from the hair card mesh";
+        }
+    }
     if (hwDoc.contains("colliders")) {   // replaces the project's collider set (collider undo: Ctrl+Z)
         a.colPushUndo();
         std::string cerr;
@@ -711,7 +760,8 @@ void exportPack(App& a, const std::string& destOverride = "") {
     bool stiff = false;
     for (size_t i = 0; i < a.smap.guideS.size() && !stiff; i++) stiff = a.smap.guideS[i] != 1.0f || (i < a.smap.guideR.size() && a.smap.guideR[i] != 1.0f);
     bool cols = a.pack.colModified || !a.colR.empty();
-    if (hw.empty() && params.empty() && !stiff && !cols) { setMsg("Export: the project has no shareable edits."); return; }
+    json tiedJ = a.fur == 0 ? a.tied.toJson(a.groom.P.size()) : json(nullptr);   // tied hair (issue 2), hair fur only
+    if (hw.empty() && params.empty() && !stiff && !cols && tiedJ.is_null()) { setMsg("Export: the project has no shareable edits."); return; }
     fs::path dest = destOverride.empty() ? P(workRoot(a)) / (author + "__" + name) : P(destOverride) / (author + "__" + name);
     std::error_code ec;
     fs::create_directories(dest, ec);
@@ -728,6 +778,11 @@ void exportPack(App& a, const std::string& destOverride = "") {
         doc["stiffness"] = {{"guides", n}, {"s", s}, {"r", r}};
     }
     if (cols) doc["colliders"] = a.colToJson();
+    if (!tiedJ.is_null()) {
+        doc["frozen"] = {{"guides", tiedJ["guides"]}, {"mask", tiedJ["mask"]}};
+        if (tiedJ.contains("look")) doc["frozen_params"] = tiedJ["look"];
+        if (tiedJ.contains("skin")) doc["skin"] = tiedJ["skin"];
+    }
     json tags = json::array();
     std::istringstream ts(f.tags);
     for (std::string t; std::getline(ts, t, ',');) {
@@ -751,7 +806,7 @@ void exportPack(App& a, const std::string& destOverride = "") {
         if (it != g_tex.end()) { g_tex.erase(it); g_texSz.erase(k); }   // not released: this frame may still draw it
     }
     a.pendingPreview = (dest / "preview.jpg").string();
-    setMsg("Exporting " + std::to_string(hw.size()) + " op(s), " + std::to_string(params.size()) + " look value(s)" + (cols ? ", colliders" : "") + (stiff ? ", stiffness map" : "") + (skipped ? " (" + std::to_string(skipped) + " unsupported skipped)" : "") + "; capturing the preview...");
+    setMsg("Exporting " + std::to_string(hw.size()) + " op(s), " + std::to_string(params.size()) + " look value(s)" + (cols ? ", colliders" : "") + (stiff ? ", stiffness map" : "") + (!tiedJ.is_null() ? ", tied hair" : "") + (skipped ? " (" + std::to_string(skipped) + " unsupported skipped)" : "") + "; capturing the preview...");
 }
 void finishExport(App& a) {
     if (!g_ef.waiting || a.previewOk < 0) return;

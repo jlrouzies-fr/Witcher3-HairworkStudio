@@ -44,6 +44,8 @@ public:
     void render(const DirectX::XMFLOAT4X4& view, const DirectX::XMFLOAT4X4& proj, float fovDeg, float w, float h,
                 ID3D11Buffer* lightCb, bool depthOnly = false);   // depthOnly: no pixel shader (game-accurate depth prepass)
     HairStats stats();
+    // preview tuning of another runtime (game-accurate / path-traced look values): the tied-hair instance follows the hair fur's
+    void copyTuning(const HairRuntime& o);
     // depth-only hair pass into the bound shadow map (SDK shadow pass: density x shadowDensityScale)
     void renderShadow(const DirectX::XMFLOAT4X4& view, const DirectX::XMFLOAT4X4& proj, float size);
     bool visBones = false;

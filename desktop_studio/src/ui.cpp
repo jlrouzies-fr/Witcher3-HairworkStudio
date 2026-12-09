@@ -2071,6 +2071,64 @@ static void drawInspector(App& a) {
             bodyEnd();
         }
     }
+    // ---- Tied hair (Studio issue 2): guides of a bun / braid / updo that are not simulated (hair fur only)
+    if (a.fur == 0) {
+        a.tied.ensure(a.groom.P.size());
+        int nT = a.tied.count(), tf = 0, mf = 0;
+        if (nT) a.tied.faceCounts(a.groom, tf, mf);
+        std::string sum = nT ? std::to_string(nT) + " guides Â· " + std::to_string(tf) + " faces" : "None";
+        if (w::sectionHeader("Tied hair", "Tied hair", ICON_LC_PAINTBRUSH, w::CI_NONE, sum.c_str(), nT > 0, false)) {
+            smallNote("Tied guides are not simulated: they follow the head as they are drawn (buns, braids, updos). On export the growth "
+                      "faces whose three guides are all tied go to a second, not simulated fur.");
+            float hw = (ImGui::GetContentRegionAvail().x - S(8)) * 0.5f;
+            bool hasSel = !a.sel.empty();
+            if (w::button("Tie selected", "Tie selected", ImVec2(hw, 0), nullptr, false, hasSel)) a.tiedSet(a.selList(), true);
+            ImGui::SameLine(0, S(8));
+            if (w::button("Untie selected", "Untie selected", ImVec2(hw, 0), nullptr, false, hasSel)) a.tiedSet(a.selList(), false);
+            if (w::button("Select tied", "Select tied", ImVec2(hw, 0), nullptr, false, nT > 0)) {
+                a.sel.clear();
+                for (size_t i = 0; i < a.tied.frozen.size() && i < a.groom.alive.size(); i++) if (a.tied.frozen[i] && a.groom.alive[i]) a.sel.insert((int)i);
+            }
+            ImGui::SameLine(0, S(8));
+            if (w::button("Untie all", "Untie all", ImVec2(hw, 0), nullptr, false, nT > 0)) { a.tied.reset(a.groom.P.size()); a.assetDirty = true; a.teleport = true; }
+            if (nT && tf == 0) smallNote("No growth face has three tied guides yet: nothing is split.", tok::WARN);
+            else if (nT && tf == (int)a.groom.faces.size()) smallNote("Every growth face is tied: leave some hair simulated (the export stops otherwise).", tok::WARN);
+            else if (mf) smallNote(std::to_string(mf) + " faces join tied and loose guides: they stay simulated.");
+            if (nT) {
+                // bone weight of the tied guides (the bun's dangle bone): export only, the Studio skeleton has no dangle bones
+                ImGui::InputTextWithHint("##tiedbone", "bone name (e.g. dyng_hair_c_01)", a.tiedBone, sizeof a.tiedBone);
+                tip("Bone the tied guides follow partly (the hairstyle's dangle bone makes a bun bob as one piece). Taken from the fur, "
+                    "else from the vanilla hair mesh's own skeleton at export. Not previewed: the Studio has no dangle bones.");
+                bool r = false;
+                w::sliderRow("tied bone weight", "Bone weight", &a.tiedW, 0, 1, "%.2f", NAN, false, &r, "Share of the bone in the tied guides' skin weights.");
+                bool nameOk = a.tiedBone[0] != 0;
+                if (w::button("Weight tied sel", hasSel ? "Weight selected tied guides" : "Weight all tied guides", ImVec2(-1, 0), nullptr, false, nameOk && a.tiedW > 0)) {
+                    json c = {{"bone", std::string(a.tiedBone)}, {"w", a.tiedW}};
+                    if (hasSel) c["where"] = "selection";
+                    json res = a.tiedCommand(c);
+                    a.status = res.contains("error") ? res["error"].get<std::string>() : res.contains("warning") ? res["warning"].get<std::string>()
+                               : std::to_string(res.value("weighted", 0)) + " tied guide(s) weighted to " + a.tiedBone;
+                }
+                int rm = -1;
+                for (size_t i = 0; i < a.tied.skin.size(); i++) {
+                    int n = 0;
+                    for (char v : a.tied.skin[i].mask) n += v ? 1 : 0;
+                    char t[160];
+                    snprintf(t, sizeof t, "%s  %.2f  Â·  %d guides", a.tied.skin[i].bone.c_str(), a.tied.skin[i].w, n);
+                    smallNote(t);
+                    ImGui::SameLine();
+                    ImGui::PushID((int)i);
+                    if (ImGui::SmallButton(ICON_LC_X "##tsk")) rm = (int)i;
+                    ImGui::PopID();
+                }
+                if (rm >= 0) a.tied.skin.erase(a.tied.skin.begin() + rm);
+                std::string lk;
+                for (auto& [k, v] : a.tied.look.items()) lk += (lk.empty() ? "" : ", ") + k.substr(k.rfind('.') + 1) + " " + v.dump();
+                if (!lk.empty()) smallNote("Look of the tied fur only: " + lk + " (set with the agent / MCP step \"tied\").");
+            }
+            bodyEnd();
+        }
+    }
     // ---- Curl tools
     {
         int nc = curlOps(a.groom);

@@ -2217,6 +2217,25 @@ def t_stiff(a):
     return S.call({"do": "stiffness", "where": a.get("where", {"all": True}), **{k: a[k] for k in ("s", "r") if k in a}})
 
 
+@tool("studio_tied", "Tied hair (buns, tied tails, anything that must not sway): marks guides as not simulated. The "
+      "export moves the growth faces whose three guides are all tied to a second fur with simulation off; faces that "
+      "join tied and loose guides stay simulated (returned as mixed_faces: tie whole locks). Hair fur only. "
+      "where + on: tie / untie guides ('selection' = the current selection); bone + w: blend the tied guides (where, "
+      "default all tied) onto a bone by name, 0 < w <= 1, e.g. a dangle bone of the hair card mesh so a bun bobs "
+      "(not previewed; the export adds the bone from the card mesh skeleton and stops if it is missing; w 0 or "
+      "remove: true drops that bone); look: {param path: number | null} look values of the tied fur only (null "
+      "removes one); clear: true unties everything. No arguments: the current state. Returns tied_guides, tied_faces, "
+      "mixed_faces, faces, look, skin, warnings.",
+      obj({"where": {"description": "a guide selector like other tools, or the string 'selection'"},
+           "on": {"type": "boolean"}, "bone": {"type": "string"}, "w": {"type": "number"},
+           "remove": {"type": "boolean"}, "look": {"type": "object"}, "clear": {"type": "boolean"}}))
+def t_tied(a):
+    cmd = {"do": "tied", **{k: a[k] for k in ("where", "on", "bone", "w", "look", "clear") if k in a}}
+    if a.get("remove") and "bone" in a:
+        cmd["w"] = 0
+    return S.call(cmd)
+
+
 @tool("studio_rig", "Lighting rig: tod 0..8 (0 = HairLab capture rig), shadows, quality 0..2, sun, sky, exposure, ... "
       "(see AGENT_GUIDE 'rig').", obj({"set": {"type": "object"}}, ["set"]))
 def t_rig(a):

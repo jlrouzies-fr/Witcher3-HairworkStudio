@@ -43,6 +43,16 @@ What it does (nothing is installed; output = build\desktop_studio\<cfg>\export\)
      --beard-geo (the Studio's <char>_<tag>_beard_*.json) rewrite its geometry (only when there are ops) and look values
      exactly as 2. / 3. do for the hair fur; perf guard vs the beard as built (short stubble guides only warn); no stiffness map. Each fur goes to the
      redfur entry of its own component (an entry named <comp>.redfur, else the first entry as before).
+  9. Tied hair (2026-12-07, Studio issue 2; opt-in, only when the project marks guides as tied): geo "tied"
+     {"mask": [0 / 1 per guide], "look": {path: [hint, value]}, "skin": [{"bone", "w", "mask"}]}. Growth faces whose three
+     guides are all tied leave the simulated fur and go to a second fur <comp>_tied.redfur with
+     physicalMaterials.simulation.simulate = 0 (same look, maps and bones; "look" values on that fur only), as the
+     pipeline's studio_geo.frozen_fur does. Faces that join tied and loose guides stay in the simulated fur (logged).
+     "skin" blends tied guides onto a bone by name (the bun bob; entries on the same guide share one weight budget,
+     2026-12-08): a bone the fur does not have is appended to the tied fur's bone table from the vanilla hair card mesh's
+     own skeleton (its dangle bones, checked against the dangle rig the hair entity imports), like hairpipe.pin_setup. Every
+     w2ent of the mod gets a second fur component <comp>_tied (template.add_fur_component) with an empty card fallback
+     mesh (buffers0.bundle). No "tied" key = nothing of this runs and the export is as before.
 """
 import argparse
 import copy
@@ -225,6 +235,203 @@ def set_collision_r(ch, cr):
     ch.set('boneSphereRadiusArray', 'array:2,0,Float', RF.arr([struct.pack('<f', r) for r in rad]))
 
 
+def split_tied(geo, log):
+    """Studio "tied" guides (geo "tied".mask) -> (simulated geo, tied geo or None). A growth face goes to the tied fur
+    when its three guides are all tied; every other face stays simulated, with all of its guides (a tied guide of a
+    mixed face is simulated there). Tied guides without a tied face are dropped from the tied fur."""
+    T = geo.get('tied') or {}
+    n = len(geo['guides'])
+    mask = np.asarray(T.get('mask') or [], bool)
+    if not mask.any():
+        return geo, None
+    if len(mask) != n:
+        raise SystemExit('tied: the mask has %d entries, the groom has %d guides' % (len(mask), n))
+    F = np.asarray(geo['F'], int).reshape(-1, 3)
+    fz = mask[F]
+    all_f = fz.all(1)
+    mixed = int((fz.any(1) & ~all_f).sum())
+    if not all_f.any():
+        log('tied: %d guides are marked, but no growth face has three tied guides: nothing to split' % int(mask.sum()))
+        return geo, None
+    if all_f.all():
+        raise SystemExit('tied: every growth face is tied, no simulated hair would be left. Untie the loose strands '
+                         '(or set the whole fur to not simulated with the look value simulate = 0).')
+
+    def sub(sel, keep):
+        idx = np.flatnonzero(keep)
+        remap = -np.ones(n, int)
+        remap[idx] = np.arange(len(idx))
+        g = {k: v for k, v in geo.items() if k != 'tied'}
+        for k in ('guides', 'bone_idx', 'bone_w'):
+            g[k] = [geo[k][i] for i in idx]
+        g['F'] = remap[F[sel]].tolist()
+        g['uv'] = [geo['uv'][i] for i in np.flatnonzero(sel)]
+        return g, idx
+
+    used_sim = np.zeros(n, bool)
+    used_sim[F[~all_f].reshape(-1)] = True
+    used_tied = np.zeros(n, bool)
+    used_tied[F[all_f].reshape(-1)] = True
+    sim, _ = sub(~all_f, used_sim | ~mask)
+    tied, tidx = sub(all_f, used_tied)
+    tied.pop('colliders', None)
+    tied.pop('collision_r', None)
+    tied['_src'] = tidx.tolist()            # index in the Studio's guide list (for the skin masks)
+    log('tied: %d of %d growth faces (%d guides) -> second fur, not simulated; simulated fur keeps %d faces / %d guides%s'
+        % (int(all_f.sum()), len(F), len(tidx), int((~all_f).sum()), len(sim['guides']),
+           '; %d faces join tied and loose guides and stay simulated' % mixed if mixed else ''))
+    return sim, tied
+
+
+def add_bones(doc, ch, names, mesh_rel, log, dyng_rels=None):
+    """append bones (by name) to a fur's bone table from the skeleton of the vanilla hair card mesh (its dangle bones),
+    parent = bone 0 (head), as hairpipe.pin_setup does -> {name: bone index}. Bones the fur already has are reused.
+    dyng_rels: the dangle rig(s) the hair entity imports (main() reads them from the mod's w2ent)."""
+    bn = ch.get('boneNames')
+    nb, = struct.unpack_from('<I', bn.value, 0)
+    ids = list(struct.unpack_from('<%dH' % nb, bn.value, 4))
+    out, new = {}, []
+    for nm in names:
+        if doc.name_idx.get(nm) in ids:
+            out[nm] = ids.index(doc.name_idx[nm])
+        elif nm not in new:
+            new.append(nm)
+    if not new:
+        return out
+    if not mesh_rel:
+        raise SystemExit('tied skin: bone(s) %s are not in the fur and the build has no hair card mesh to take them from' % ', '.join(new))
+    import gamefiles as G
+    mb = G.mesh_bones(mesh_rel)
+    rig = {n: np.asarray(m, float) for n, m in zip(mb['names'], mb['rig'])}
+    miss = [n for n in new if n not in rig]
+    if miss:
+        raise SystemExit('tied skin: bone(s) %s are neither in the fur nor in the hair mesh %s (its bones: %s)'
+                         % (', '.join(miss), mesh_rel, ', '.join(mb['names'])))
+    # 2026-12-08 (as the in-game tested Ciri / Triss bun builds check it, Studio issue 2): the bone must be a node of the
+    # hair's dangle rig, the skeleton the fur component follows in game. The rig is the CDyngResource the hair entity
+    # imports (dyng_rels). Its file name is not the card mesh's: Ciri c_05_wa__ciri.w3dyng matches, Cerys is
+    # c_16_wa__cerys_dyng.w3dyng, Keira c_01_wa__keira_dyng.w3dyng; <card mesh>.w3dyng is only the fallback when the
+    # entity names no rig.
+    from cr2w_reader import CR2WFile
+    rels = [r for r in (dyng_rels or [mesh_rel[:-len('.w2mesh')] + '.w3dyng']) if G.exists(r)]
+    if not rels:
+        log('tied skin: note: no dangle rig found to check %s against (looked for %s)'
+            % (', '.join(new), ', '.join(dyng_rels or [mesh_rel[:-len('.w2mesh')] + '.w3dyng'])))
+    else:
+        nodes = {}
+        for r in rels:
+            dy = CR2WFile(G.get(r)).tree()[0]
+            nodes.update(zip(dy['nodeNames'], dy['nodeParents']))
+        off = [n for n in new if n not in nodes]
+        if off:
+            raise SystemExit('tied skin: bone(s) %s are in the hair mesh but not in its dangle rig %s: nothing would move '
+                             'them in game' % (', '.join(off), ', '.join(rels)))
+        odd = {n: nodes[n] for n in new if nodes[n] != 'head'}
+        if odd:
+            log('tied skin: note: dangle parent(s) %s are not head; the fur parents the bone(s) to bone 0' % odd)
+
+    def app(key, items, count_key=None):
+        pr = ch.get(key)
+        k, = struct.unpack_from('<I', pr.value, 0)
+        assert k == nb, (key, k, nb)
+        pr.value = struct.pack('<I', k + len(items)) + pr.value[4:] + b''.join(items)
+
+    app('boneNames', [struct.pack('<H', doc.name(n)) for n in new])
+    app('boneRigMatrices', [RF.enc_mat(doc, rig[n].tolist()) for n in new])
+    app('boneParents', [struct.pack('<i', 0) for n in new])
+    if ch.get('boneVertexEpsilons') is not None:
+        app('boneVertexEpsilons', [struct.pack('<f', 0.151) for n in new])
+    app('bindPoses', [RF.enc_mat(doc, np.linalg.inv(rig[n]).tolist()) for n in new])
+    ch.set('boneCount', 'Uint32', struct.pack('<I', nb + len(new)))
+    for k, n in enumerate(new):
+        out[n] = nb + k
+    log('tied skin: bone(s) %s appended to the tied fur from %s' % (', '.join(new), mesh_rel))
+    return out
+
+
+def skin_tied(tied, skin, bone_ix, log):
+    """blend the masked tied guides onto bones. All entries that cover a guide share ONE budget: existing weights x
+    (1 - sum of their w), each bone gets its own w (2026-12-08: a bun on two dangle bones, as on Triss, is
+    head 1 - w / bone A w/2 / bone B w/2; applied one after the other the second entry would shrink the first).
+    One entry = existing x (1 - w), the bone gets w, as before. A sum above 1 is refused. 4 influences per guide: a new
+    bone takes a free slot, else the smallest of the guide's own weights (logged) and the rest is renormalised. Refused:
+    more than 4 bones on a guide, and 4 new bones on a guide whose own weights still count (sum under 1): they would
+    take every slot and the guide would leave its own bones (head) altogether."""
+    src = tied['_src']
+    ents = [(e['bone'], bone_ix[e['bone']], float(e['w']), e.get('mask') or []) for e in (skin or [])]
+    cnt = [0] * len(ents)
+    srcset = set(src)
+    n_drop, w_drop = 0, 0.0
+    for j, i in enumerate(src):
+        es = [(q, b, w) for q, (_, b, w, m) in enumerate(ents) if i < len(m) and m[i]]
+        if not es:
+            continue
+        tot = sum(w for _, _, w in es)
+        if tot > 1.0 + 1e-6:
+            raise SystemExit('tied skin: guide %d is weighted %.3f in all to %s (more than 1)'
+                             % (i, tot, ', '.join(ents[q][0] for q, _, _ in es)))
+        bi, bw = [int(x) for x in tied['bone_idx'][j]], [float(x) * (1.0 - tot) for x in tied['bone_w'][j]]
+        here = {b for _, b, _ in es}
+        own = {bi[s] for s in range(4) if bw[s] > 0.0}
+        names_here = ', '.join(dict.fromkeys(ents[q][0] for q, _, _ in es))
+        if len(here) > 4:
+            raise SystemExit('tied skin: guide %d is weighted to %d bones (%s): a guide holds 4 bone weights'
+                             % (i, len(here), names_here))
+        if len(here) == 4 and own and not (here & own):
+            raise SystemExit('tied skin: guide %d is weighted to 4 new bones (%s) with %.3f in all: they would take all 4 '
+                             'bone weights of the guide and it would leave its own bones. Use at most 3 bones there, or '
+                             'weights that sum to 1' % (i, names_here, tot))
+        fixed = set()
+        lost = 0.0
+        for q, b, w in es:
+            k = next((s for s in range(4) if bi[s] == b and (bw[s] > 0.0 or s in fixed)), None)
+            if k is None:
+                free = [s for s in range(4) if s not in fixed and bw[s] <= 0.0]
+                k = free[0] if free else min((s for s in range(4) if s not in fixed), key=lambda s: bw[s])
+                lost += bw[k]
+                bw[k], bi[k] = 0.0, b
+            bw[k] += w
+            fixed.add(k)
+            cnt[q] += 1
+        if lost > 0.0:
+            n_drop += 1
+            w_drop = max(w_drop, lost)
+        t = sum(bw)
+        tied['bone_idx'][j] = bi
+        tied['bone_w'][j] = [x / t for x in bw] if t > 0 else bw
+    for q, (name, _, w, m) in enumerate(ents):
+        skipped = sum(1 for i, v in enumerate(m) if v and i not in srcset)
+        log('tied skin: %d guides weighted %.3f to %s%s' % (cnt[q], w, name,
+            '; %d masked guides are not in the tied fur (ignored)' % skipped if skipped else ''))
+    if n_drop:
+        log('tied skin: note: %d guide(s) had no free bone weight: the smallest of their own weights (up to %.3f) was '
+            'dropped and the rest renormalised, so the bones there get a little more than asked' % (n_drop, w_drop))
+
+
+def tied_fur_bytes(main_bytes, tied, look_set, skin, mesh_rel, log, w3_keys=True, dyng_rels=None):
+    """the tied fur: the finished simulated fur (look, maps, bones, textures) with the tied geometry, simulate = 0, the
+    tied-only look values and the skin bones (same recipe as studio_geo.frozen_fur_bytes)."""
+    doc = CR2WDoc.parse(main_bytes)
+    ch = Chunk(doc, 0)
+    changed = []
+    if skin:
+        ix = add_bones(doc, ch, [e['bone'] for e in skin], mesh_rel, log, dyng_rels)
+        skin_tied(tied, skin, ix, log)
+    set_geometry(doc, ch, dict(tied, colliders=None, collision_r=None))
+    apply_value(doc, ch, ['physicalMaterials', 'simulation', 'simulate'], 'Bool', encode(doc, 'Bool', 0))
+    for path, (hint, value) in (look_set or {}).items():
+        pth = path.split('.')
+        typ = resolve_type(doc, ch, pth, hint, value, log, w3_keys)
+        if typ is None:
+            continue
+        apply_value(doc, ch, pth, typ, encode(doc, typ, value))
+        changed.append(path)
+    ch.commit()
+    out = doc.to_bytes()
+    RF.verify(out)
+    return out, changed
+
+
 def stiffness_xbm(png, path, n=512):
     import headtex
     from PIL import Image
@@ -341,6 +548,9 @@ def main():
         if pr['errors']:
             msg = 'perf check: ' + '; '.join(pr['errors']) + r' (fix: py tools\hairworks\perf_budget.py ops <geo> -o fix.json)'
             log('warning (never blocks, 2026-10-15): ' + msg)
+    # 2026-12-07 opt-in (Studio issue 2): tied guides -> a second, not simulated fur (see 9. above)
+    tied_spec = geo.get('tied') or {}
+    geo, tied_geo = split_tied(geo, log)
     fur = desk_prep.find_fur(a.cfg)
     if not fur:
         raise SystemExit('no built redfur for ' + a.cfg)
@@ -356,7 +566,7 @@ def main():
         for k in ('importFile', 'importFileTimeStamp', 'importUnitsScale'):
             ch.remove(k)
     changed = []
-    if edits.get('ops') or geo.get('unique_uv'):
+    if edits.get('ops') or geo.get('unique_uv') or tied_geo:
         set_geometry(doc, ch, geo)
         changed.append('geometry (%d guides, %d faces)' % (len(geo['guides']), len(geo['F'])))
     elif geo.get('colliders') or geo.get('collision_r'):
@@ -454,13 +664,70 @@ def main():
     files = [(redfur_rel, out_bytes)] + extra_files
     src_bundle = os.path.join(ROOT, mod['bundle'])
     ents = {e.name: e for e in bundle_entries(src_bundle)}
+    bufs = []
+    tied_comp = None
+    if tied_geo:
+        import template
+        _C = json.load(open(os.path.join(HW, 'chars', a.cfg + '.json'))) if os.path.exists(os.path.join(HW, 'chars', a.cfg + '.json')) else {}
+        # the hair's own card mesh: the entry of the fur's component (else the first 'hair' part, else the first)
+        _hc = [m for m in (D.get('hair_cards') or []) if m.get('path')]
+        cards = ([m['path'] for m in _hc if m.get('name') == D.get('comp')] or [m['path'] for m in _hc if m.get('part') == 'hair']
+                 or [m['path'] for m in _hc])
+        card_mesh = cards[0] if cards else None
+        tied_comp = (D.get('comp') or os.path.basename(redfur_rel)[:-len('.redfur')]) + '_tied'
+        tied_rel = redfur_rel[:-len('.redfur')] + '_tied.redfur'
+        # the dangle rig(s) the hair entity imports (CDyngResource): add_bones checks appended bones against them
+        from cr2w_reader import CR2WFile
+        dyng_rels = []
+        for w in mod.get('w2ent', []):
+            for im in CR2WFile(bundle_read(src_bundle, ents[w])).imports:
+                if im.get('path', '').lower().endswith('.w3dyng') and im['path'] not in dyng_rels:
+                    dyng_rels.append(im['path'])
+        t_bytes, t_changed = tied_fur_bytes(out_bytes, tied_geo, tied_spec.get('look'), tied_spec.get('skin'), card_mesh, log,
+                                            a.w3_keys, dyng_rels)
+        files.append((tied_rel, t_bytes))
+        log('tied redfur: %s, %d bytes, %d guides / %d faces, not simulated%s' % (
+            tied_rel, len(t_bytes), len(tied_geo['guides']), len(tied_geo['F']), '; look: ' + ', '.join(t_changed) if t_changed else ''))
+        if not card_mesh:
+            raise SystemExit('tied: the build has no vanilla hair card mesh (desk.json hair_cards), which the second fur '
+                             'component needs for its empty card fallback')
+        fb_rel = card_mesh[:-len('.w2mesh')] + '_empty.w2mesh'
+        if fb_rel in ents:
+            files.append((fb_rel, bundle_read(src_bundle, ents[fb_rel])))
+        else:
+            w_, b_, _st = template.subset_mesh(card_mesh, lambda c_: np.zeros(c_['nv'], bool))
+            files.append((fb_rel, w_))
+            bufs.append((fb_rel + '.1.buffer', b_))
+        template.OUTER_ONLY = bool(_C.get('template_outer_only'))
+        template.DROP_FLAT = bool(_C.get('template_drop_flat'))
+        template.FLAT_COMP = _C.get('template_flat_comp')
+        template.FLAT_NULL_FURS = tuple(_C.get('template_flat_null_furs', ()))
     for w in mod.get('w2ent', []):
-        files.append((w, bundle_read(src_bundle, ents[w])))
+        wd = bundle_read(src_bundle, ents[w])
+        if tied_comp:
+            main_comp = tied_comp[:-len('_tied')]
+
+            def _has(name):
+                try:
+                    template._find_mesh(CR2WDoc.parse(wd), name)
+                    return True
+                except KeyError:
+                    return False
+            if _has(tied_comp):
+                log('tied: %s already has the component %s' % (w, tied_comp))
+            elif not _has(main_comp):
+                log('warning: %s has no component %s: the tied fur is not attached there' % (w, main_comp))
+            else:
+                wd = template.add_fur_component(wd, main_comp, tied_comp, tied_rel, fb_rel)
+                log('tied: %s + fur component %s -> %s' % (w, tied_comp, tied_rel))
+        files.append((w, wd))
     _meshes = [n for n in ents if n.endswith('.w2mesh')]
     if _meshes:   # 2026-10-16 note only: beard builds' eyebrow subset meshes (+ buffers) are not repackaged here
         log('note: the release mod also has %d mesh(es) not in this dev export (%s); the pipeline build '
             '(studio_to_config -> HairLab / hairpipe build) ships them' % (len(_meshes), ', '.join(os.path.basename(m) for m in _meshes)))
     bundles = [write_legacy_bundle(os.path.join(content, 'blob0.bundle'), files)]
+    if bufs:
+        bundles.append(write_legacy_bundle(os.path.join(content, 'buffers0.bundle'), bufs))
     write_legacy_metadata_store(os.path.join(content, 'metadata.store'), bundles)
     chk = {e.name: e for e in bundle_entries(os.path.join(content, 'blob0.bundle'))}
     for rel, data in files:
@@ -509,6 +776,10 @@ def main():
             xs[path] = [typ, value]
     if a.release:
         C['core'] = True        # pipeline release mode (hairpipe build --release): writes the Core requirement script too
+    if tied_geo:
+        C['note_tied'] = ('tied hair (Studio, %d guides / %d faces in a second not simulated fur %s): not a pipeline key yet '
+                          '(the pipeline equivalent is studio_geo.frozen_fur with presplit); the mod above carries it'
+                          % (len(tied_geo['guides']), len(tied_geo['F']), tied_comp))
     if a.stiffness:
         C['note_stiffness_map'] = 'painted stiffness map: not a pipeline key yet; the mod above carries it'
     if b_edits.get('ops') or b_look.get('set'):
