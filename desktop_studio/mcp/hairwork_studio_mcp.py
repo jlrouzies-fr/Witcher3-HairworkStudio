@@ -2221,7 +2221,9 @@ def t_stiff(a):
       "export moves the growth faces whose three guides are all tied to a second fur with simulation off; faces that "
       "join tied and loose guides stay simulated (returned as mixed_faces: tie whole locks). Hair fur only. "
       "where + on: tie / untie guides ('selection' = the current selection); bone + w: blend the tied guides (where, "
-      "default all tied) onto a bone by name, 0 < w <= 1, e.g. a dangle bone of the hair card mesh so a bun bobs "
+      "default all tied) onto a bone by name, 0 < w <= 1, e.g. a dangle bone of the hair card mesh so a bun bobs; bones "
+      "on the same guides share one budget (their w sum to at most 1, at most 4 bones on a guide; a bun on two dangle "
+      "bones is two calls of w/2) "
       "(not previewed; the export adds the bone from the card mesh skeleton and stops if it is missing; w 0 or "
       "remove: true drops that bone); look: {param path: number | null} look values of the tied fur only (null "
       "removes one); clear: true unties everything. No arguments: the current state. Returns tied_guides, tied_faces, "
@@ -2816,7 +2818,7 @@ def handle(msg):
     if m == "initialize":
         return {"protocolVersion": msg.get("params", {}).get("protocolVersion", PROTOCOL),
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "hairwork-studio", "version": "0.5.1"},
+                "serverInfo": {"name": "hairwork-studio", "version": "0.6.0"},
                 "instructions": "Live Hairwork Studio session (Witcher 3 HairWorks grooms). Start with studio_open, "
                                 "studio_shots, studio_compare (vanilla | as opened | current). Find bald patches with "
                                 "studio_render overlay=scalp + studio_scalp_coverage, locate them with studio_pick / "

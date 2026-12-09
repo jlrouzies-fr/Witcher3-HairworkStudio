@@ -493,6 +493,7 @@ json App::tiedCommand(const json& c) {
         bool okName = !bone.empty() && bone.size() <= 40;
         for (char ch : bone) okName = okName && (isalnum((unsigned char)ch) || ch == '_');
         if (!okName) { r["error"] = "tied: bone must be a plain bone name (letters, digits, _)"; return r; }
+        std::vector<TiedSkin> before = tied.skin;
         auto it = std::find_if(tied.skin.begin(), tied.skin.end(), [&](const TiedSkin& s) { return s.bone == bone; });
         if (w <= 0.0f) { if (it != tied.skin.end()) tied.skin.erase(it); }
         else {
@@ -509,6 +510,13 @@ json App::tiedCommand(const json& c) {
             r["weighted"] = nSet;
             if (!nSet) { tied.skin.erase(it); r["warning"] = "no tied guide in the selection: tie the guides first"; }
             else if (pack.boneIndex(bone) < 0) r["note"] = "the fur has no bone '" + bone + "': the export takes it from the hair card mesh's skeleton (its dangle bones) and stops if it is not there";
+        }
+        // the export refuses these (desk_export.skin_tied): say so now and change nothing
+        if (std::string er = tied.skinError(); !er.empty()) {
+            tied.skin = before;
+            r.erase("weighted"); r.erase("note"); r.erase("warning");
+            r["error"] = "tied: " + er + " (nothing changed)";
+            return r;
         }
     }
     if (c.contains("look") && c["look"].is_object())

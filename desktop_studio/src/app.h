@@ -5,7 +5,7 @@
 inline constexpr const char* kCommunityRepo = "jlrouzies-fr/Witcher3-HairworkCommunity";
 #include <windows.h>
 
-#define GSD_VERSION "0.5.1"
+#define GSD_VERSION "0.6.0"
 
 #include <algorithm>
 #include <atomic>

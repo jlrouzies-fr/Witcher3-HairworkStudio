@@ -455,6 +455,12 @@ std::vector<std::string> packExtrasErrors(const json& doc) {
             if (!ok) break;
         }
         if (!ok) e.push_back("skin needs 'frozen' and is a list (at most 8) of {bone (name), w (0-1), mask (0 / 1 per guide)}");
+        else for (size_t i = 0; i < (size_t)fzN; i++) {   // as the export: one weight budget and 4 bone weights per guide
+            double sum = 0; int nb = 0;
+            for (auto& s : sk) if (s["mask"][i].get<double>() != 0) { sum += s["w"].get<double>(); nb++; }
+            if (nb > 4) { e.push_back("skin: a guide is weighted to more than 4 bones"); break; }
+            if (sum > 1.0 + 1e-6) { e.push_back("skin: a guide is weighted more than 1 in all (bones on the same guides share one budget)"); break; }
+        }
     }
     return e;
 }

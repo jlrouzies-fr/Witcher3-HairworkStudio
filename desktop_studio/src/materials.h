@@ -48,6 +48,17 @@ struct TiedState {
     json look = json::object();
     std::vector<TiedSkin> skin;
     void reset(size_t n) { frozen.assign(n, 0); look = json::object(); skin.clear(); }
+    // the export's rules that need no fur (desk_export.skin_tied, 2026-12-08): the bones of one guide share one weight
+    // budget (sum of w <= 1) and a guide holds 4 bone weights. Empty = fine.
+    std::string skinError() const {
+        for (size_t i = 0; i < frozen.size(); i++) {
+            float sum = 0; int nb = 0;
+            for (auto& s : skin) if (i < s.mask.size() && s.mask[i]) { sum += s.w; nb++; }
+            if (nb > 4) return "guide " + std::to_string(i) + " would be weighted to " + std::to_string(nb) + " bones: a guide holds 4 bone weights";
+            if (sum > 1.0f + 1e-4f) return "guide " + std::to_string(i) + " would be weighted " + std::to_string(sum).substr(0, 5) + " in all (more than 1): bones on the same guides share one budget";
+        }
+        return {};
+    }
     void ensure(size_t n) { if (frozen.size() < n) frozen.resize(n, 0); for (auto& s : skin) if (s.mask.size() < n) s.mask.resize(n, 0); }
     int count() const { int c = 0; for (char v : frozen) c += v ? 1 : 0; return c; }
     bool any() const { for (char v : frozen) if (v) return true; return false; }

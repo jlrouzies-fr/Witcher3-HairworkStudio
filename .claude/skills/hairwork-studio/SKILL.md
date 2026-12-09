@@ -72,4 +72,5 @@ Recipe for bald spots and a parting: top-camera `studio_render overlay: "scalp"`
 - "HairworkStudio.exe not found": set `HAIRWORK_STUDIO_EXE`. Game not found: set `HWFA_GAME`.
 - The Studio log is `<studio>\build\desktop_studio\serve.log`. If the Studio process crashes the MCP restarts it and replays your edits (the reply says so).
 - Two agents at once: give each its own `HWS_SESSION` (folder name) and `HWS_PORT` in the environment.
+- Field notes from in-game tests (buns as a frozen fur, bun bob on dangle bones, lock ends, curls, nape hairs, path-traced colour, what the preview cannot show): `desktop_studio/docs/agents/FIELD_NOTES.md`.
 - Deeper reference (in the release zip: `docs\AGENT_GUIDE.md` and `docs\guide\guide.html`): `desktop_studio/docs/AGENT_GUIDE.md` (command line, `--agent` scripts, export internals) and the human manual `desktop_studio/docs/guide/guide.html`.
